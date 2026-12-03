@@ -34,7 +34,7 @@ Run these commands as root. Edit the installed config with your hostname, ACME e
 
 ## Configure the streaming servers
 
-Enable native TLS for the stations in Centova Cast. Use the following examples to check each station's active configuration. Replace `stream.example.com` with the hostname in your installed configuration and use your Centova installation path. [Centova Cast native TLS setup](https://centova.com/en/faq/cast3/information/prevent_mixed_content_and_insecure_warnings)
+Use the following examples to check the configuration files that SHOUTcast and Icecast actually load. Replace `stream.example.com` with the hostname in your installed configuration and use your Centova installation path.
 
 ### SHOUTcast
 
@@ -55,7 +55,7 @@ In the Icecast configuration's existing `<paths>` section, set the certificate p
 
 #### Enable HTTPS on an Icecast port
 
-For a Centova-managed station, enable **Allow native TLS** in the station's administrator settings and set **Enable native TLS** to **Yes** in the station settings. Save through Centova so the setting survives regeneration of the Icecast configuration. [Centova Cast native TLS setup](https://centova.com/en/faq/cast3/information/prevent_mixed_content_and_insecure_warnings)
+The Icecast station tested here loads its settings from `/usr/local/centovacast/var/vhosts/STATION_USERNAME/etc/server.conf`. Find the active configuration for your station and use its `<listen-socket>` block to configure the HTTPS port.
 
 In Icecast 2.4.4, TLS is enabled per listener. To convert an existing port to HTTPS, add `<ssl>1</ssl>` to that port's existing `<listen-socket>` block. To keep an HTTP listener available for existing players or source encoders, use a separate, unused port for the HTTPS listener. For example:
 
