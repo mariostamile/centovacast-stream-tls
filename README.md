@@ -53,6 +53,21 @@ In the Icecast configuration's existing `<paths>` section, set the certificate p
 <ssl-certificate>/usr/local/centovacast/etc/ssl/stream.example.com.icecast.pem</ssl-certificate>
 ```
 
+#### Enable HTTPS on an Icecast port
+
+For a Centova-managed station, enable **Allow native TLS** in the station's administrator settings and set **Enable native TLS** to **Yes** in the station settings. Save through Centova so the setting survives regeneration of the Icecast configuration. [Centova Cast native TLS setup](https://centova.com/en/faq/cast3/information/prevent_mixed_content_and_insecure_warnings)
+
+In Icecast 2.4.4, TLS is enabled per listener. To convert an existing port to HTTPS, add `<ssl>1</ssl>` to that port's existing `<listen-socket>` block. To keep an HTTP listener available for existing players or source encoders, use a separate, unused port for the HTTPS listener. For example:
+
+```xml
+<listen-socket>
+    <port>9100</port>
+    <ssl>1</ssl>
+</listen-socket>
+```
+
+The listener uses the PEM in `<ssl-certificate>` above. Allow inbound TCP traffic on the HTTPS port where required, restart the station, and confirm playback with a URL such as `https://stream.example.com:9100/live`. If you converted an existing HTTP port, update any clients using that port to connect over HTTPS. Use the resulting HTTPS tune-in URL in the runner's station list. [Icecast listener configuration](https://www.icecast.org/docs/icecast-2.4.1/config-file.html)
+
 These paths are set once. On renewal, the scripts replace the certificate files at those same paths and have Centova reload or restart the selected stations.
 
 ## Issue the initial Icecast certificate
