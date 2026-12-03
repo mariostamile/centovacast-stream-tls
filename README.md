@@ -1,15 +1,22 @@
 # Centova Cast stream TLS
 
-Deploy and renew HTTPS certificates for Centova Cast v3 stations using native TLS. SHOUTcast uses the certificate renewed by Centova. Icecast uses a separate RSA certificate. Station hostnames, ports, and mount paths stay the same.
+Deploy and renew HTTPS certificates for Centova Cast v3 stations using native TLS. Station hostnames, ports, and mount paths stay the same.
 
 ## Requirements
 
+- The Centova Cast control panel and the SHOUTcast and Icecast instances managed by these scripts must run on the same Linux server. The scripts write local certificate files and use Centova's local commands to reload or restart stations.
 - Root access on the Centova host, Bash 4.2+, OpenSSL, curl, GNU coreutils, util-linux, and POSIX ACL tools.
 - Centova Cast v3 with `ccmanage`, `sumanage`, and `lego`. Renewal uses the `lego` v3.4 command syntax.
 - One DNS hostname shared by the stations, native TLS enabled, and station certificate paths pointing to the files below.
 - A CA bundle that validates both certificate chains and public HTTP access to the configured ACME challenge webroot.
 
 The deployment approach was tested with Centova Cast 3.3.5, SHOUTcast 2, and Icecast 2.4.4. The Icecast pilot worked with RSA. Both pilots needed a restart to load the replacement certificate.
+
+## Reuse the control panel certificate
+
+If your Centova Cast control panel already uses a Let's Encrypt certificate, that certificate can also secure native HTTPS streams when it covers the hostname in their tune-in URLs and the streaming server supports its key type. Configure the streaming server to load the certificate chain and matching private key, then reload or restart it to pick up the change. [Centova Cast native TLS setup](https://centova.com/en/faq/cast3/information/prevent_mixed_content_and_insecure_warnings)
+
+The scripts use Centova's existing certificate for SHOUTcast and a separate RSA certificate for Icecast. That reflects the tested setup, where SHOUTcast worked with the panel's EC certificate and the Icecast installation needed RSA.
 
 ## Install
 
@@ -22,10 +29,10 @@ Run these commands as root. Edit the installed config with your hostname, ACME e
 
 | Server | Certificate source | Files under Centova's `etc/ssl` |
 | --- | --- | --- |
-| SHOUTcast | Centova ACME output in `certificates/` | `HOST.crt` (full chain) and `HOST.key` |
+| SHOUTcast | Existing Centova control panel certificate in `certificates/` | `HOST.crt` (full chain) and `HOST.key` |
 | Icecast | Separate RSA ACME output | `HOST.icecast.pem` (full chain and private key) |
 
-Centova issues the SHOUTcast source certificate separately. For the initial Icecast certificate, set the variables to match your config and read the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/) before using `--accept-tos`.
+For the initial Icecast certificate, set the variables to match your config and read the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/) before using `--accept-tos`.
 
 ```sh
 HOST=stream.example.com
