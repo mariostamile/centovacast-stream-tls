@@ -1,0 +1,94 @@
+#!/bin/bash
+# Daily certificate renewal and stream deployment. Run as root on the Centova host.
+set -euo pipefail
+umask 077
+
+deploy=/usr/local/sbin/deploy-stream-tls
+
+if [[ $# -ne 1 || ( "$1" != --check && "$1" != --run ) ]]; then
+    echo "Usage: renew-and-deploy-stream-tls --check|--run" >&2
+    exit 2
+fi
+config=/etc/centovacast-stream-tls.conf
+if (( EUID != 0 )); then
+    echo "Run as root on the Centova host." >&2
+    exit 1
+fi
+if [[ -L "$config" || ! -f "$config" || "$(stat -c '%u:%a' "$config")" != 0:600 ]]; then
+    echo "Install a root-owned 0600 config at $config." >&2
+    exit 1
+fi
+source "$config"
+: "${host:?Set host in the config}"
+if [[ ! "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ ]]; then
+    echo "Set host to the DNS name served by the certificate." >&2
+    exit 1
+fi
+
+if [[ ! -x "$deploy" ]]; then
+    echo "Install $deploy before running this script." >&2
+    exit 1
+fi
+if [[ -z "${shoutcast[0]:-}" && -z "${icecast[0]:-}" ]]; then
+    echo "Configure at least one station in $config." >&2
+    exit 1
+fi
+
+args=(--check)
+status=0
+icecast_ready=1
+if [[ "$1" == --run ]]; then
+    ccshadow="$centova/etc/.ccshadow"
+    if [[ -L "$ccshadow" || ! -f "$ccshadow" || "$(stat -c '%u:%a' "$ccshadow")" != 0:600 ]]; then
+        echo "Set up Centova unattended management before running the nightly job." >&2
+        exit 1
+    fi
+    exec 9>/var/lock/renew-and-deploy-stream-tls.lock
+    flock -n 9 || { echo "Stream certificate job is already running." >&2; exit 1; }
+    args=(--apply --unattended)
+    if [[ "${allow_restart:-0}" == 1 ]]; then
+        args+=(--allow-restart)
+    fi
+    # Centova's existing cron job handles the SHOUTcast certificate source.
+    if [[ -z "${icecast[0]:-}" ]]; then
+        icecast_ready=0
+    elif [[ -z "${acme_email:-}" ]]; then
+        echo "Configure the Icecast ACME account email." >&2
+        icecast_ready=0
+        status=1
+    elif [[ -L "$icecast_acme" || ! -d "$icecast_acme" ||
+          "$(stat -c '%u:%a' "$icecast_acme")" != 0:700 ]]; then
+        echo "Icecast ACME state must be in a root-owned 0700 directory: $icecast_acme" >&2
+        icecast_ready=0
+        status=1
+    elif ! (
+        # The web service must be able to read the HTTP-01 challenge file.
+        umask 022
+        "$centova/sbin/lego" --email "$acme_email" --domains "$host" \
+            --key-type rsa2048 --path "$icecast_acme" --http \
+            --http.webroot "$centova/etc/ssl/acme-challenges" renew --days 30
+    ); then
+        echo "Icecast renewal failed. Its deployment was skipped." >&2
+        icecast_ready=0
+        status=1
+    fi
+fi
+
+run_stations() {
+    local type=$1 station
+    shift
+    for station in "$@"; do
+        if ! "$deploy" "${args[@]}" "$type" --station "$station"; then
+            echo "Certificate check or deployment failed: $station" >&2
+            status=1
+        fi
+    done
+}
+
+if [[ -n "${shoutcast[0]:-}" ]]; then
+    run_stations --shoutcast "${shoutcast[@]}"
+fi
+if (( icecast_ready )) && [[ -n "${icecast[0]:-}" ]]; then
+    run_stations --icecast "${icecast[@]}"
+fi
+exit "$status"

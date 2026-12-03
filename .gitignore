@@ -1,0 +1,10 @@
+.ccshadow
+*.key
+*.pem
+*.crt
+.env
+stations.conf
+centovacast-stream-tls.conf
+.lego/
+.stream-tls-*/
+*.log

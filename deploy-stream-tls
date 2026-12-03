@@ -1,0 +1,269 @@
+#!/bin/bash
+# Deploy separate ACME certificates to Centova Cast stream servers.
+set -euo pipefail
+umask 077
+
+if [[ "${1:-}" == --help ]]; then
+    echo "Usage: deploy-stream-tls --check|--apply --shoutcast|--icecast --station USER=HTTPS_URL [--station ...] [--allow-restart] [--unattended]"
+    exit 0
+fi
+
+config=/etc/centovacast-stream-tls.conf
+if (( EUID != 0 )); then
+    echo "Run as root on the Centova host." >&2
+    exit 1
+fi
+if [[ -L "$config" || ! -f "$config" || "$(stat -c '%u:%a' "$config")" != 0:600 ]]; then
+    echo "Install a root-owned 0600 config at $config." >&2
+    exit 1
+fi
+source "$config"
+: "${host:?Set host in the config}"
+if [[ ! "$host" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ ]]; then
+    echo "Set host to the DNS name served by the certificate." >&2
+    exit 1
+fi
+
+ssl_dir="$centova/etc/ssl"
+shoutcast_source="$ssl_dir/certificates/$host"
+icecast_source="$icecast_acme/certificates/$host"
+ccmanage="$centova/bin/ccmanage"
+sumanage="$centova/sbin/sumanage"
+ccshadow="$centova/etc/.ccshadow"
+mode=
+server_type=
+allow_restart=0
+unattended=0
+users=()
+ports=()
+urls=()
+
+usage() {
+    echo "Usage: deploy-stream-tls --check|--apply --shoutcast|--icecast --station USER=https://$host:PORT/MOUNT [--station ...] [--allow-restart] [--unattended]"
+}
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+while (( $# )); do
+    case "$1" in
+        --help) usage; exit 0 ;;
+        --check|--apply)
+            [[ -z "$mode" ]] || fail "Choose one mode."
+            mode=$1
+            ;;
+        --shoutcast|--icecast)
+            [[ -z "$server_type" ]] || fail "Choose one streaming server type."
+            server_type=$1
+            ;;
+        --allow-restart) allow_restart=1 ;;
+        --unattended) unattended=1 ;;
+        --station)
+            (( $# >= 2 )) || fail "Missing station target."
+            shift
+            user=${1%%=*}
+            url=${1#*=}
+            [[ "$user" =~ ^[a-zA-Z0-9_-]+$ && "${user,,}" != all ]] ||
+                fail "Specify a single Centova username for each target."
+            url_pattern='^:([0-9]{1,5})/[^[:space:]#]+$'
+            url_suffix=${url#"https://$host"}
+            [[ "$url_suffix" != "$url" && "$url_suffix" =~ $url_pattern ]] || fail "Use the original HTTPS URL with its port and mount."
+            port=${BASH_REMATCH[1]}
+            (( 10#$port >= 1 && 10#$port <= 65535 )) || fail "Invalid port: $port"
+            for previous in ${users[@]+"${users[@]}"}; do
+                [[ "${previous,,}" != "${user,,}" ]] || fail "Duplicate station: $user"
+            done
+            users+=("$user")
+            ports+=("$port")
+            urls+=("$url")
+            ;;
+        *) usage >&2; fail "Unknown argument: $1" ;;
+    esac
+    shift
+done
+
+[[ -n "$mode" && -n "$server_type" && -n "${users[0]:-}" ]] || { usage >&2; exit 1; }
+
+manager=$ccmanage
+if (( unattended )); then
+    [[ ! -L "$ccshadow" && -f "$ccshadow" && "$(stat -c '%u:%a' "$ccshadow")" == 0:600 ]] ||
+        fail "Unattended mode requires Centova's root-owned 0600 .ccshadow."
+    manager=$sumanage
+fi
+[[ -x "$manager" ]] || fail "Missing Centova command: $manager"
+for command in openssl curl timeout flock runuser setfacl install cmp; do
+    command -v "$command" >/dev/null || fail "Required command unavailable: $command"
+done
+
+# Lock the certificate directory itself, including in read-only check mode.
+exec 9<"$ssl_dir"
+flock -n 9 || fail "Another stream certificate deployment is running."
+
+cert_target="$ssl_dir/$host.crt"
+key_target="$ssl_dir/$host.key"
+icecast_target="$ssl_dir/$host.icecast.pem"
+
+if [[ "$server_type" == --icecast ]]; then
+    leaf="$icecast_source.crt"
+    chain=$leaf
+    key="$icecast_source.key"
+    targets=("$icecast_target")
+    openssl rsa -in "$key" -passin pass: -noout ||
+        fail "The Icecast certificate requires an RSA key."
+else
+    leaf="$shoutcast_source.crt"
+    chain="$shoutcast_source.pem"
+    key="$shoutcast_source.key"
+    targets=("$cert_target" "$key_target")
+fi
+
+for target in "${targets[@]}"; do
+    [[ ! -L "$target" && -f "$target" && "$(stat -c %h "$target")" == 1 ]] ||
+        fail "Expected an existing regular file with one link: $target"
+done
+runuser -u "$stream_user" -- test -x "$ssl_dir" || fail "The stream user cannot traverse $ssl_dir."
+
+fingerprint() {
+    openssl x509 -in "$1" -noout -fingerprint -sha256
+}
+
+validate_source() {
+    local leaf_file=$1 chain_file=$2 key_file=$3
+    local leaf_hash chain_hash cert_public key_public
+    openssl verify -trusted_first -purpose sslserver -verify_hostname "$host" \
+        -CAfile "$ca_bundle" -untrusted "$chain_file" "$leaf_file"
+    leaf_hash=$(fingerprint "$leaf_file")
+    chain_hash=$(fingerprint "$chain_file")
+    [[ "$leaf_hash" == "$chain_hash" ]] || fail "Source certificate and chain differ."
+    cert_public=$(openssl x509 -in "$leaf_file" -noout -pubkey)
+    key_public=$(openssl pkey -in "$key_file" -passin pass: -pubout)
+    [[ "$cert_public" == "$key_public" ]] || fail "Source certificate and key do not match."
+    expected_hash=$leaf_hash
+}
+
+validate_source "$leaf" "$chain" "$key"
+
+for i in "${!users[@]}"; do
+    echo "${users[$i]}: checking ${urls[$i]}"
+    timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/$2"' _ "$host" "${ports[$i]}" ||
+        fail "Station port is unreachable. No files changed."
+done
+echo "$expected_hash"
+
+if [[ "$mode" == --check ]]; then
+    echo "Check passed. Apply will restrict key-bearing files and grant the stream user read access."
+    echo "No files or station state changed."
+    exit 0
+fi
+if (( ! unattended )) && [[ ! -t 0 ]]; then
+    fail "Run manual apply from an interactive SSH session."
+fi
+
+work=$(mktemp -d "$ssl_dir/.stream-tls-XXXXXXXX")
+keep_work=0
+cleanup() {
+    if (( keep_work )); then
+        echo "Previous files are in $work" >&2
+    else
+        rm -rf -- "$work"
+    fi
+}
+trap cleanup EXIT
+mkdir "$work/previous"
+for target in "${targets[@]}"; do
+    cp -p -- "$target" "$work/previous/"
+done
+
+install -m 0644 -o root -g "$stream_group" "$chain" "$work/$host.crt"
+install -m 0640 -o root -g "$stream_group" "$key" "$work/$host.key"
+cp -- "$leaf" "$work/leaf.pem"
+validate_source "$work/leaf.pem" "$work/$host.crt" "$work/$host.key"
+# Centova's renewal wrapper resets owner/group and mode within ssl_dir.
+# An explicit user ACL keeps the stream user's read access under the resulting 0640 mask.
+if [[ "$server_type" == --icecast ]]; then
+    { cat "$work/$host.crt"; printf '\n'; cat "$work/$host.key"; } > "$work/$host.icecast.pem"
+    chown "root:$stream_group" "$work/$host.icecast.pem"
+    chmod 0640 "$work/$host.icecast.pem"
+    setfacl -m "u:$stream_user:r--" "$work/$host.icecast.pem"
+else
+    setfacl -m "u:$stream_user:r--" "$work/$host.key"
+fi
+
+replaced=()
+keep_work=1
+for target in "${targets[@]}"; do
+    name=${target##*/}
+    if cmp -s -- "$work/$name" "$target" &&
+        [[ "$(stat -c '%u:%g:%a' "$work/$name")" == "$(stat -c '%u:%g:%a' "$target")" ]] &&
+        runuser -u "$stream_user" -- test -r "$target"; then
+        continue
+    fi
+    if ! mv -f -- "$work/$name" "$target"; then
+        for previous in ${replaced[@]+"${replaced[@]}"}; do
+            cp -p -- "$work/previous/${previous##*/}" "$work/restore" &&
+                mv -f -- "$work/restore" "$previous" ||
+                fail "File rollback failed. Restore from the previous files."
+        done
+        fail "File replacement failed and previous files were restored."
+    fi
+    replaced+=("$target")
+done
+for target in "${targets[@]}"; do
+    runuser -u "$stream_user" -- test -r "$target" || fail "The stream user cannot read $target."
+done
+echo "Selected stream certificate files are in place."
+
+served_certificate_matches() {
+    local actual_hash
+    actual_hash=$(
+        timeout 6 openssl s_client -connect "$host:$1" -servername "$host" \
+            -CAfile "$ca_bundle" -verify_return_error -verify_hostname "$host" \
+            </dev/null 2>/dev/null |
+        openssl x509 -noout -fingerprint -sha256 2>/dev/null
+    ) || return 1
+    [[ "$actual_hash" == "$expected_hash" ]]
+}
+
+wait_for_certificate() {
+    local attempt
+    for (( attempt=0; attempt < 4; attempt++ )); do
+        served_certificate_matches "$1" && return 0
+        sleep 2
+    done
+    return 1
+}
+
+verify_audio() {
+    local sample
+    # A continuous stream is intentionally stopped after one byte.
+    sample=$(curl --silent --fail --globoff --noproxy '*' --cacert "$ca_bundle" \
+        --connect-timeout 4 --max-time 8 -- "$1" | head -c 1 | wc -c) || :
+    [[ "$sample" -eq 1 ]]
+}
+
+for i in "${!users[@]}"; do
+    user=${users[$i]}
+    port=${ports[$i]}
+    if ! served_certificate_matches "$port"; then
+        echo "$user: requesting Centova reload"
+        "$manager" batch --method=reload "--username=$user" ||
+            echo "$user: reload returned an error" >&2
+        if ! wait_for_certificate "$port"; then
+            (( allow_restart )) ||
+                fail "$user is not serving the new certificate. Later stations were skipped."
+            echo "$user: requesting Centova restart"
+            "$manager" batch --method=restart "--username=$user" ||
+                fail "$user: Centova restart failed."
+            wait_for_certificate "$port" ||
+                fail "$user is not serving the new certificate. Later stations were skipped."
+        fi
+    fi
+    verify_audio "${urls[$i]}" ||
+        fail "$user serves the new certificate, but the listener URL returned no stream data."
+    echo "$user: verified certificate and stream response"
+done
+
+keep_work=0
+echo "Deployment complete."
