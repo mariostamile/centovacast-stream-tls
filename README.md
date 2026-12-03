@@ -32,6 +32,31 @@ Run these commands as root. Edit the installed config with your hostname, ACME e
 | SHOUTcast | Existing Centova control panel certificate in `certificates/` | `HOST.crt` (full chain) and `HOST.key` |
 | Icecast | Separate RSA ACME output | `HOST.icecast.pem` (full chain and private key) |
 
+## Configure the streaming servers
+
+Enable native TLS for the stations in Centova Cast. Use the following examples to check each station's active configuration. Replace `stream.example.com` with the hostname in your installed configuration and use your Centova installation path. [Centova Cast native TLS setup](https://centova.com/en/faq/cast3/information/prevent_mixed_content_and_insecure_warnings)
+
+### SHOUTcast
+
+Set two paths in the SHOUTcast configuration. The `.crt` file contains the server certificate and its intermediate chain, and the `.key` file contains the matching private key.
+
+```ini
+sslcertificatefile=/usr/local/centovacast/etc/ssl/stream.example.com.crt
+sslcertificatekeyfile=/usr/local/centovacast/etc/ssl/stream.example.com.key
+```
+
+### Icecast
+
+In the Icecast configuration's existing `<paths>` section, set the certificate path to the combined PEM. It contains the RSA certificate chain followed by its private key. The Icecast 2.4.4 configuration used here has the following entry:
+
+```xml
+<ssl-certificate>/usr/local/centovacast/etc/ssl/stream.example.com.icecast.pem</ssl-certificate>
+```
+
+These paths are set once. On renewal, the scripts replace the certificate files at those same paths and have Centova reload or restart the selected stations.
+
+## Issue the initial Icecast certificate
+
 For the initial Icecast certificate, set the variables to match your config and read the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/) before using `--accept-tos`.
 
 ```sh
